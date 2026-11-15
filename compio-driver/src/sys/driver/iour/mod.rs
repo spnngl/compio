@@ -1,5 +1,9 @@
 use std::{
-    marker::PhantomData, mem::ManuallyDrop, panic::AssertUnwindSafe, sync::Arc, time::Duration,
+    marker::PhantomData,
+    mem::ManuallyDrop,
+    panic::AssertUnwindSafe,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 use crate::sys::{extra::IourExtra, prelude::*};
@@ -513,22 +517,70 @@ impl AsRawFd for Driver {
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        // Close the io_uring ring *before* freeing the in-flight keys.
-        // Closing the ring fd makes the kernel wait for in-flight ops to
-        // finish or be cancelled, so it will no longer read from or write to
-        // the buffers owned by those keys. Without this, the kernel could
-        // touch a freed (and potentially recycled) heap allocation, which
-        // corrupts the glibc heap and typically surfaces as
-        // `malloc_consolidate(): unaligned fastbin chunk detected` /
-        // `corrupted double-linked list` during thread shutdown.
+        // The kernel may write into the buffers of an op in flight until the
+        // op posts its last CQE, and closing the ring does not wait for that:
+        // the kernel tears a ring down asynchronously, and a child process
+        // between `fork` and `exec` holds the ring open past our `close`. A
+        // buffer freed before then corrupts the heap (`free(): corrupted
+        // unsorted chunks`, `malloc_consolidate(): unaligned fastbin chunk
+        // detected`). So cancel every op in flight and reap its completion.
+        self.cancel_in_flight();
         unsafe { ManuallyDrop::drop(&mut self.inner) };
 
         // `in_flight` holds one reference per submitted op: `push_raw_with_key`
-        // leaks it, and `poll_entries` takes it back when it hands the op to
-        // its future. Whatever is left here is ours to free, and the kernel is
-        // done with it.
-        for (_, user_data) in self.in_flight.drain() {
-            drop(unsafe { ErasedKey::from_raw(user_data) });
+        // leaks it. An op left here did not complete in time and the kernel
+        // may still write into it: leak it rather than free memory in use.
+        self.in_flight.clear();
+    }
+}
+
+impl Driver {
+    /// How long dropping the driver waits for its cancelled ops to complete.
+    const DROP_TIMEOUT: Duration = Duration::from_secs(1);
+
+    /// Cancels every op in flight, then reaps completions until none is left
+    /// in flight or [`Self::DROP_TIMEOUT`] has passed.
+    fn cancel_in_flight(&mut self) {
+        let keys: Vec<usize> = self.in_flight.values().copied().collect();
+        for user_data in keys {
+            let cancel = AsyncCancel::new(user_data as _)
+                .build()
+                .user_data(Self::CANCEL);
+            #[allow(clippy::useless_conversion)]
+            if self.push_raw(cancel.into()).is_err() {
+                break;
+            }
+        }
+        let deadline = Instant::now() + Self::DROP_TIMEOUT;
+        loop {
+            self.reap_in_flight();
+            let left = deadline.saturating_duration_since(Instant::now());
+            if self.in_flight.is_empty() || left.is_zero() {
+                break;
+            }
+            if let Err(e) = self.submit_and_wait(1, Some(left))
+                && !matches!(
+                    e.raw_os_error(),
+                    Some(libc::ETIME | libc::EINTR | libc::EBUSY | libc::EAGAIN)
+                )
+            {
+                break;
+            }
+        }
+    }
+
+    /// Frees the ops whose last CQE is in the completion queue, waking no
+    /// future: theirs are gone.
+    fn reap_in_flight(&mut self) {
+        for entry in self.inner.completion() {
+            match entry.user_data() {
+                Self::CANCEL | Self::NOTIFY => {}
+                _ if more(entry.flags()) => {}
+                user_data => {
+                    let key = unsafe { ErasedKey::from_raw(user_data as _) };
+                    Self::remove_in_flight(&mut self.in_flight, &key);
+                }
+            }
         }
     }
 }
