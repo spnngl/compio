@@ -198,6 +198,7 @@ impl ConnectionInner {
         let mut event_stream = self.events_rx.stream().ready_chunks(100);
         let mut send_buf = Some(Vec::with_capacity(self.state().conn.current_mtu() as usize));
         let mut transmit_fut = pin!(Fuse::terminated());
+        let mut close_timeout = false;
 
         loop {
             let mut state = select! {
@@ -205,7 +206,11 @@ impl ConnectionInner {
                 _ = timer => {
                     timer.reset(None);
                     let mut state = self.state();
-                    state.conn.handle_timeout(Instant::now());
+                    if state.conn.is_closed() {
+                        close_timeout = true;
+                    } else {
+                        state.conn.handle_timeout(Instant::now());
+                    }
                     state
                 }
                 events = event_stream.select_next_some() => {
@@ -242,7 +247,14 @@ impl ConnectionInner {
                 }
             }
 
-            timer.reset(state.conn.poll_timeout());
+            // Drain only once the CONNECTION_CLOSE is sent.
+            if close_timeout && transmit_fut.is_terminated() {
+                close_timeout = false;
+                state.conn.handle_timeout(Instant::now());
+            }
+            if !close_timeout {
+                timer.reset(state.conn.poll_timeout());
+            }
 
             while let Some(event) = state.conn.poll_endpoint_events() {
                 let _ = self.events_tx.send((self.handle, event));

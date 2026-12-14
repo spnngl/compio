@@ -7,7 +7,7 @@ use std::{
 use compio_io::AsyncWriteExt;
 use compio_net::UdpSocket;
 use compio_quic::{ClientBuilder, ConnectionError, Endpoint, TransportConfig};
-use futures_util::join;
+use futures_util::{future::join_all, join};
 
 mod common;
 use common::{config_pair, subscribe};
@@ -150,6 +150,53 @@ async fn close_after_poll_stopped_loses_nothing() {
     );
 
     endpoint.shutdown().await.unwrap();
+}
+
+/// A server stalled past the closing period right after `close` still sends
+/// the CONNECTION_CLOSE.
+#[compio_macros::test]
+async fn close_survives_a_stall() {
+    const IDLE: Duration = Duration::from_secs(3);
+    let mut transport = TransportConfig::default();
+    transport.max_idle_timeout(Some(IDLE.try_into().unwrap()));
+    let (mut server_config, client_config) = config_pair(Some(transport));
+    // A timer due during the stall besides the closing one.
+    let mut transport = TransportConfig::default();
+    transport.max_idle_timeout(Some(IDLE.try_into().unwrap()));
+    transport.keep_alive_interval(Some(Duration::from_millis(100)));
+    server_config.transport_config(Arc::new(transport));
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let runtime = compio_runtime::Runtime::builder().event_interval(1).build();
+        runtime.unwrap().block_on(async move {
+            let endpoint = Endpoint::server("127.0.0.1:0", server_config)
+                .await
+                .unwrap();
+            tx.send(endpoint.local_addr().unwrap()).unwrap();
+            let mut conns = Vec::new();
+            for _ in 0..8 {
+                conns.push(endpoint.wait_incoming().await.unwrap().await.unwrap());
+            }
+            conns.iter().for_each(|conn| conn.close(7u32.into(), b""));
+            std::thread::sleep(Duration::from_millis(500));
+            join_all(conns.iter().map(|conn| conn.closed())).await;
+        })
+    });
+
+    let endpoint = Endpoint::client("127.0.0.1:0").await.unwrap();
+    let addr = rx.recv().unwrap();
+    let mut conns = Vec::new();
+    for _ in 0..8 {
+        let connecting = endpoint.connect(addr, "localhost", Some(client_config.clone()));
+        conns.push(connecting.unwrap().await.unwrap());
+    }
+    // Not `closed`: a stateless reset from the gone server may replace the
+    // error.
+    for result in join_all(conns.iter().map(|conn| conn.accept_uni())).await {
+        assert!(matches!(result, Err(ConnectionError::ApplicationClosed(_))));
+    }
+    server.join().unwrap();
 }
 
 #[compio_macros::test]
